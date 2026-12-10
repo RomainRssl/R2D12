@@ -187,17 +187,32 @@ _CLASS_COLORS: dict[str, int] = {
 }
 
 
-def _build_class_embeds(title: str, classes_data: dict, classes_max: dict | None = None) -> list[discord.Embed]:
-    """Retourne une liste d'embeds : un header + un embed par classe (description = liste complète)."""
+def _build_class_embeds(
+    title: str,
+    classes_data: dict,
+    classes_max: dict | None = None,
+    mono: bool = False,
+) -> list[discord.Embed]:
+    """Retourne une liste d'embeds : un header + un embed par classe (description = liste complète).
+
+    En monoclasse (``mono=True``), pas de choix de classe : la liste est alimentée
+    directement par les boutons S'inscrire / Se désinscrire de l'annonce."""
     total = sum(len(v) for v in classes_data.values())
 
     # Embed d'en-tête avec les instructions
-    header = discord.Embed(
-        title=f"🏁 {title}",
-        description=(
+    if mono:
+        instructions = (
+            "Liste des pilotes inscrits à la course.\n"
+            "Utilisez les boutons « S'inscrire » / « Se désinscrire » de l'annonce."
+        )
+    else:
+        instructions = (
             "Choisissez votre classe en cliquant sur le bouton correspondant.\n"
             "Cliquez à nouveau sur votre classe pour vous désinscrire."
-        ),
+        )
+    header = discord.Embed(
+        title=f"🏁 {title}",
+        description=instructions,
         color=0xE63946,
     )
     header.set_footer(text=f"Par amour du spin · {total} pilote(s) inscrit(s)")
@@ -209,6 +224,8 @@ def _build_class_embeds(title: str, classes_data: dict, classes_max: dict | None
         max_p = (classes_max or {}).get(class_name)
         count_str = f"{count}/{max_p}" if max_p else str(count)
         description = "\n".join(f"• {m['name']}" for m in members) if members else "*Aucun inscrit*"
+        if len(description) > 4096:
+            description = description[:4093] + "…"
         color = _CLASS_COLORS.get(class_name.lower().replace(" ", ""), 0xE63946)
         embed = discord.Embed(
             title=f"🏎️ {class_name} — {count_str} pilote(s)",
@@ -278,7 +295,9 @@ class ClassButton(discord.ui.Button):
             if channel and data.get("message_id"):
                 msg = await channel.fetch_message(int(data["message_id"]))
                 await msg.edit(
-                    embeds=_build_class_embeds(data["title"], data["classes"], data.get("classes_max"))
+                    embeds=_build_class_embeds(
+                    data["title"], data["classes"], data.get("classes_max"), mono=data.get("mono", False)
+                )
                 )
         except Exception as e:
             logger.warning("Impossible de mettre à jour le message de classe : %s", e)
@@ -295,12 +314,50 @@ class ClassRegistrationView(discord.ui.View):
 
 # ── Bouton inscription simple ─────────────────────────────────────
 
-async def _refresh_inscrit_counts(guild: discord.Guild, role_id: int):
+def _count_role_members(role: discord.Role, joined: int | None = None, left: int | None = None) -> int:
+    """Compte les membres du rôle en corrigeant le cache.
+
+    Juste après add_roles/remove_roles, le cache des membres n'est pas encore
+    forcément à jour (l'événement Discord arrive après) : on force donc la
+    présence/absence de l'utilisateur qui vient d'agir."""
+    ids = {m.id for m in role.members}
+    if joined is not None:
+        ids.add(joined)
+    if left is not None:
+        ids.discard(left)
+    return len(ids)
+
+
+async def _find_channel_embed_msg(race_ch: discord.TextChannel, stored_id) -> discord.Message | None:
+    """Retrouve le message d'infos de la course dans le channel privé.
+
+    Utilise l'ID stocké, sinon cherche le premier message du bot contenant le
+    champ « Inscrits » (anciennes courses ou ID perdu)."""
+    if stored_id:
+        try:
+            return await race_ch.fetch_message(int(stored_id))
+        except (discord.NotFound, discord.HTTPException, ValueError):
+            pass
+    me_id = race_ch.guild.me.id
+    async for m in race_ch.history(limit=30, oldest_first=True):
+        if m.author.id != me_id or not m.embeds:
+            continue
+        if any("Inscrits" in f.name for f in m.embeds[0].fields):
+            return m
+    return None
+
+
+async def _refresh_inscrit_counts(
+    guild: discord.Guild,
+    role_id: int,
+    joined: int | None = None,
+    left: int | None = None,
+):
     """Met à jour le compteur d'inscrits sur l'annonce principale et l'embed du channel privé."""
     role = guild.get_role(role_id)
     if not role:
         return
-    inscrit_count = len(role.members)
+    inscrit_count = _count_role_members(role, joined=joined, left=left)
     msgs = _load_msgs()
     for msg_id_str, data in msgs.items():
         if data.get("role_id") != role_id:
@@ -327,25 +384,98 @@ async def _refresh_inscrit_counts(guild: discord.Guild, role_id: int):
             logger.warning("Mise à jour inscrit channel principal : %s", e)
 
         # Mise à jour dans le channel privé de la course
-        if data.get("channel_embed_msg_id") and data.get("channel_id"):
+        if data.get("channel_id"):
             try:
                 race_ch = guild.get_channel(int(data["channel_id"]))
+                ch_msg = None
                 if race_ch:
-                    ch_msg = await race_ch.fetch_message(int(data["channel_embed_msg_id"]))
-                    if ch_msg.embeds:
-                        emb2 = ch_msg.embeds[0].copy()
-                        updated2 = False
-                        for i, field in enumerate(emb2.fields):
-                            if "Inscrits" in field.name:
-                                emb2.set_field_at(i, name=field.name, value=str(inscrit_count), inline=field.inline)
-                                updated2 = True
-                                break
-                        if not updated2:
-                            emb2.add_field(name="👥 Inscrits", value=str(inscrit_count), inline=True)
-                        await ch_msg.edit(embed=emb2)
+                    ch_msg = await _find_channel_embed_msg(race_ch, data.get("channel_embed_msg_id"))
+                    if ch_msg is None:
+                        logger.warning(
+                            "Message d'infos introuvable dans le channel privé de '%s'", data.get("title")
+                        )
+                    elif str(ch_msg.id) != str(data.get("channel_embed_msg_id")):
+                        # Mémoriser l'ID retrouvé pour les prochaines fois
+                        fresh = _load_msgs()
+                        if msg_id_str in fresh:
+                            fresh[msg_id_str]["channel_embed_msg_id"] = str(ch_msg.id)
+                            with open(DATA_MESSAGES, "w") as f:
+                                json.dump(fresh, f, ensure_ascii=False, indent=2)
+                if ch_msg and ch_msg.embeds:
+                    emb2 = ch_msg.embeds[0].copy()
+                    updated2 = False
+                    for i, field in enumerate(emb2.fields):
+                        if "Inscrits" in field.name:
+                            emb2.set_field_at(i, name=field.name, value=str(inscrit_count), inline=field.inline)
+                            updated2 = True
+                            break
+                    if not updated2:
+                        emb2.add_field(name="👥 Inscrits", value=str(inscrit_count), inline=True)
+                    await ch_msg.edit(embed=emb2)
             except Exception as e:
                 logger.warning("Mise à jour inscrit channel privé : %s", e)
         break
+
+
+def _race_entry_for_role(role_id: int) -> dict | None:
+    return next((d for d in _load_msgs().values() if d.get("role_id") == role_id), None)
+
+
+async def _add_user_to_mono_list(guild: discord.Guild, role_id: int, member: discord.Member):
+    """Ajoute le pilote à la liste des inscrits d'une course monoclasse."""
+    race_entry = _race_entry_for_role(role_id)
+    if not race_entry or not race_entry.get("channel_id"):
+        return
+    key = str(race_entry["channel_id"])
+    regs = _load_registrations()
+    data = regs.get(key)
+    if not data or not data.get("mono"):
+        return
+    uid = str(member.id)
+    cls = next(iter(data["classes"]), None)
+    if cls is None:
+        return
+    if any(m["id"] == uid for m in data["classes"][cls]):
+        return
+    data["classes"][cls].append({"id": uid, "name": member.display_name})
+    _save_registrations(regs)
+    await _update_class_message(guild, key, data)
+
+
+async def _sync_mono_list(guild: discord.Guild, key: str, role: discord.Role):
+    """Aligne la liste monoclasse sur les membres du rôle (ajouts/retraits manqués)."""
+    regs = _load_registrations()
+    data = regs.get(key)
+    if not data or not data.get("mono"):
+        return
+    cls = next(iter(data["classes"]), None)
+    if cls is None:
+        return
+    role_ids = {str(m.id): m for m in role.members}
+    current = [m for m in data["classes"][cls] if m["id"] in role_ids]
+    known = {m["id"] for m in current}
+    for uid, member in role_ids.items():
+        if uid not in known:
+            current.append({"id": uid, "name": member.display_name})
+    if current == data["classes"][cls]:
+        return
+    data["classes"][cls] = current
+    _save_registrations(regs)
+    await _update_class_message(guild, key, data)
+
+
+async def _update_class_message(guild: discord.Guild, key: str, data: dict):
+    try:
+        channel = guild.get_channel(int(key))
+        if channel and data.get("message_id"):
+            msg = await channel.fetch_message(int(data["message_id"]))
+            await msg.edit(
+                embeds=_build_class_embeds(
+                    data["title"], data["classes"], data.get("classes_max"), mono=data.get("mono", False)
+                )
+            )
+    except Exception as e:
+        logger.warning("Impossible de mettre à jour le message des inscrits : %s", e)
 
 
 async def _remove_user_from_classes(guild: discord.Guild, role_id: int, uid: str) -> list[str]:
@@ -372,18 +502,10 @@ async def _remove_user_from_classes(guild: discord.Guild, role_id: int, uid: str
         return []
 
     _save_registrations(regs)
+    await _update_class_message(guild, key, data)
 
-    try:
-        channel = guild.get_channel(int(key))
-        if channel and data.get("message_id"):
-            msg = await channel.fetch_message(int(data["message_id"]))
-            await msg.edit(
-                embeds=_build_class_embeds(data["title"], data["classes"], data.get("classes_max"))
-            )
-    except Exception as e:
-        logger.warning("Impossible de mettre à jour le message de classe : %s", e)
-
-    return removed
+    # En monoclasse, la liste reflète l'inscription : pas de message « classe retirée »
+    return [] if data.get("mono") else removed
 
 
 class RaceButton(discord.ui.Button):
@@ -412,7 +534,8 @@ class RaceButton(discord.ui.Button):
 
         await interaction.response.defer(ephemeral=True)
         await interaction.user.add_roles(role)
-        await _refresh_inscrit_counts(interaction.guild, self.role_id)
+        await _add_user_to_mono_list(interaction.guild, self.role_id, interaction.user)
+        await _refresh_inscrit_counts(interaction.guild, self.role_id, joined=interaction.user.id)
         await interaction.followup.send(
             f"✅ Inscrit pour **{role.name}** !", ephemeral=True
         )
@@ -446,7 +569,7 @@ class UnregisterButton(discord.ui.Button):
         removed_classes = await _remove_user_from_classes(
             interaction.guild, self.role_id, str(interaction.user.id)
         )
-        await _refresh_inscrit_counts(interaction.guild, self.role_id)
+        await _refresh_inscrit_counts(interaction.guild, self.role_id, left=interaction.user.id)
 
         text = f"❌ Vous êtes désinscrit de **{role.name}**."
         if removed_classes:
@@ -482,6 +605,8 @@ class Calendar(commands.Cog):
 
         # Restaurer les vues de sélection de classe
         for key, data in _load_registrations().items():
+            if data.get("mono"):
+                continue
             classes = list(data.get("classes", {}).keys())
             if classes and data.get("message_id"):
                 view = ClassRegistrationView(classes, int(key))
@@ -663,6 +788,8 @@ class Calendar(commands.Cog):
         classes = race.get("classes", [])
         if len(classes) >= 2:
             await self._post_class_selection(race_channel, race, classes)
+        else:
+            await self._post_mono_list(race_channel, race)
 
         # Briefing d'avant-course
         try:
@@ -702,6 +829,38 @@ class Calendar(commands.Cog):
             "message_id": str(msg.id),
             "classes": classes_data,
             "classes_max": classes_max,
+        }
+        _save_registrations(regs)
+
+    async def _post_mono_list(
+        self,
+        channel: discord.TextChannel,
+        race: dict,
+        role: discord.Role | None = None,
+    ):
+        """Poste la liste des pilotes inscrits pour une course monoclasse (sans choix de classe)."""
+        classes = [c for c in race.get("classes", []) if c]
+        class_name = classes[0] if classes else "Pilotes"
+        members = []
+        if role:
+            members = [
+                {"id": str(m.id), "name": m.display_name}
+                for m in sorted(role.members, key=lambda m: m.display_name.lower())
+            ]
+        classes_data = {class_name: members}
+        classes_max = {
+            k: v for k, v in (race.get("classes_max") or {}).items() if k == class_name
+        }
+        msg = await channel.send(
+            embeds=_build_class_embeds(race["title"], classes_data, classes_max, mono=True),
+        )
+        regs = _load_registrations()
+        regs[str(channel.id)] = {
+            "title": race["title"],
+            "message_id": str(msg.id),
+            "classes": classes_data,
+            "classes_max": classes_max,
+            "mono": True,
         }
         _save_registrations(regs)
 
@@ -1069,14 +1228,19 @@ class Calendar(commands.Cog):
                 continue
 
             # Mettre à jour l'embed dans le channel privé de la course
-            if data.get("channel_embed_msg_id") and data.get("channel_id"):
+            if data.get("channel_id"):
                 try:
                     race_ch = guild.get_channel(int(data["channel_id"]))
                     if race_ch:
-                        ch_msg = await race_ch.fetch_message(int(data["channel_embed_msg_id"]))
-                        await ch_msg.edit(embed=self._build_embed(race, inscrit_count=inscrit_count))
+                        ch_msg = await _find_channel_embed_msg(race_ch, data.get("channel_embed_msg_id"))
+                        if ch_msg:
+                            await ch_msg.edit(embed=self._build_embed(race, inscrit_count=inscrit_count))
                 except Exception as e:
                     logger.warning("refresh_course — impossible de mettre à jour channel privé pour '%s' : %s", data.get("title"), e)
+
+                # Monoclasse : resynchroniser la liste des pilotes avec le rôle
+                if role:
+                    await _sync_mono_list(guild, str(data["channel_id"]), role)
 
             updated += 1
 
@@ -1087,7 +1251,7 @@ class Calendar(commands.Cog):
 
     @discord.app_commands.command(
         name="courserestaurer",
-        description="Reposte les messages de sélection de classe manquants dans les channels de course",
+        description="Reposte les messages de sélection de classe / liste des inscrits manquants",
     )
     async def course_restaurer(self, interaction: discord.Interaction):
         if not self._is_admin(interaction.user):
@@ -1110,19 +1274,23 @@ class Calendar(commands.Cog):
                 continue  # Déjà un message de sélection de classe
 
             race = _find_api_race(races_api, data)
-            if not race or not race.get("classes") or len(race["classes"]) < 2:
+            if not race:
                 continue
 
             try:
                 ch = await self.bot.fetch_channel(int(data["channel_id"]))
-                await self._post_class_selection(ch, race, race["classes"])
+                if len(race.get("classes") or []) >= 2:
+                    await self._post_class_selection(ch, race, race["classes"])
+                else:
+                    role = ch.guild.get_role(data.get("role_id", 0))
+                    await self._post_mono_list(ch, race, role)
                 count += 1
                 logger.info("courserestaurer — sélection restaurée pour '%s'", data.get("title"))
             except Exception as e:
                 logger.error("courserestaurer — erreur '%s' : %s", data.get("title"), e)
 
         await interaction.followup.send(
-            f"✅ {count} message(s) de sélection de classe restauré(s).",
+            f"✅ {count} message(s) d'inscription restauré(s).",
             ephemeral=True,
         )
 
