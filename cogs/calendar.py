@@ -359,9 +359,15 @@ async def _refresh_inscrit_counts(
         return
     inscrit_count = _count_role_members(role, joined=joined, left=left)
     msgs = _load_msgs()
+    found = False
     for msg_id_str, data in msgs.items():
         if data.get("role_id") != role_id:
             continue
+        found = True
+        logger.info(
+            "Inscrits '%s' : %d (channel privé %s, message %s)",
+            data.get("title"), inscrit_count, data.get("channel_id"), data.get("channel_embed_msg_id"),
+        )
 
         # Mise à jour dans le channel principal
         try:
@@ -384,9 +390,13 @@ async def _refresh_inscrit_counts(
             logger.warning("Mise à jour inscrit channel principal : %s", e)
 
         # Mise à jour dans le channel privé de la course
-        if data.get("channel_id"):
+        if not data.get("channel_id"):
+            logger.warning("Course '%s' sans channel privé enregistré", data.get("title"))
+        else:
             try:
                 race_ch = guild.get_channel(int(data["channel_id"]))
+                if race_ch is None:
+                    race_ch = await guild.fetch_channel(int(data["channel_id"]))
                 ch_msg = None
                 if race_ch:
                     ch_msg = await _find_channel_embed_msg(race_ch, data.get("channel_embed_msg_id"))
@@ -412,9 +422,12 @@ async def _refresh_inscrit_counts(
                     if not updated2:
                         emb2.add_field(name="👥 Inscrits", value=str(inscrit_count), inline=True)
                     await ch_msg.edit(embed=emb2)
+                    logger.info("Compteur du channel privé mis à jour (message %s)", ch_msg.id)
             except Exception as e:
-                logger.warning("Mise à jour inscrit channel privé : %s", e)
+                logger.warning("Mise à jour inscrit channel privé : %r", e)
         break
+    if not found:
+        logger.warning("Aucune course enregistrée pour le rôle %s : compteurs non mis à jour", role_id)
 
 
 def _race_entry_for_role(role_id: int) -> dict | None:
