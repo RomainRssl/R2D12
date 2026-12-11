@@ -65,9 +65,11 @@ from discord.ext import commands, tasks
 from .calendar import (
     ClassRegistrationView,
     _build_class_embeds,
+    _consume_button_action,
     _count_role_members,
     _find_channel_embed_msg,
     _load_registrations,
+    _mark_button_action,
     _save_registrations,
     _slugify,
     _update_class_message,
@@ -297,13 +299,14 @@ async def _refresh_manche(
                 data["classes"][cls] = current
                 _save_registrations(regs)
                 await _update_class_message(guild, key, data)
-        elif left:
-            # Multicatégorie : retirer le pilote désinscrit de sa catégorie
-            uid = str(left.id)
+        else:
+            # Multicatégorie : retirer des catégories les pilotes qui n'ont
+            # plus le rôle (désinscrits, rôle retiré à la main, partis du serveur)
             changed = False
             for c, lst in data.get("classes", {}).items():
-                if any(m["id"] == uid for m in lst):
-                    data["classes"][c] = [m for m in lst if m["id"] != uid]
+                kept = [m for m in lst if m["id"] in members]
+                if len(kept) != len(lst):
+                    data["classes"][c] = kept
                     changed = True
             if changed:
                 _save_registrations(regs)
@@ -351,12 +354,14 @@ class TournoiButton(discord.ui.Button):
                     ephemeral=True,
                 )
                 return
+            _mark_button_action(interaction.user.id, role.id)
             await interaction.user.add_roles(role)
             await _refresh_manche(interaction.guild, role, joined=interaction.user, main_msg=interaction.message)
             await interaction.followup.send(f"✅ Inscrit pour **{role.name}** !", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
+        _mark_button_action(interaction.user.id, role.id)
         await interaction.user.add_roles(role)
         await _refresh_manche(interaction.guild, role, joined=interaction.user, main_msg=interaction.message)
         await interaction.followup.send(f"✅ Inscrit pour **{role.name}** !", ephemeral=True)
@@ -381,6 +386,7 @@ class TournoiUnregisterButton(discord.ui.Button):
             await interaction.response.send_message("Vous n'êtes pas inscrit.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
+        _mark_button_action(interaction.user.id, role.id)
         await interaction.user.remove_roles(role)
         await _refresh_manche(interaction.guild, role, left=interaction.user, main_msg=interaction.message)
         await interaction.followup.send(f"❌ Désinscrit de **{role.name}**.", ephemeral=True)
@@ -435,6 +441,46 @@ class Tournois(commands.Cog):
     def cog_unload(self):
         self.check_tournois_loop.cancel()
         self.check_manche_reminders.cancel()
+
+    # ── Rôles modifiés hors des boutons ──────────────────────────────────
+
+    @staticmethod
+    def _manche_role_ids() -> set[int]:
+        return {
+            annonce.get("role_id")
+            for entry in (_load_state() or {}).values()
+            for annonce in entry.get("annonces", {}).values()
+        }
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        """Rôle de manche ajouté/retiré à la main (staff) : compteurs et listes à jour."""
+        if before.roles == after.roles:
+            return
+        manche_roles = self._manche_role_ids()
+        before_ids = {r.id for r in before.roles}
+        after_ids = {r.id for r in after.roles}
+        for rid in (after_ids - before_ids) & manche_roles:
+            if _consume_button_action(after.id, rid):
+                continue
+            role = after.guild.get_role(rid)
+            if role:
+                await _refresh_manche(after.guild, role, joined=after)
+        for rid in (before_ids - after_ids) & manche_roles:
+            if _consume_button_action(after.id, rid):
+                continue
+            role = after.guild.get_role(rid)
+            if role:
+                await _refresh_manche(after.guild, role, left=after)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        """Pilote parti du serveur : retiré des manches auxquelles il était inscrit."""
+        manche_roles = self._manche_role_ids()
+        for rid in {r.id for r in member.roles} & manche_roles:
+            role = member.guild.get_role(rid)
+            if role:
+                await _refresh_manche(member.guild, role, left=member)
 
     # ── Commandes admin ───────────────────────────────────────────────────
 
@@ -578,7 +624,9 @@ class Tournois(commands.Cog):
             except Exception as e:
                 logger.warning("Ping du rôle de notification impossible : %s", e)
 
-    async def _announce_manche(self, entry: dict, champ: dict, manche: dict) -> discord.Message:
+    async def _announce_manche(
+        self, entry: dict, champ: dict, manche: dict, save=lambda: None
+    ) -> discord.Message:
         """Traite une manche exactement comme une course seule
         (cogs.calendar._announce_race) : rôle + salon privé dédié, annonce
         avec boutons dans RACES_CHANNEL_ID, message d'info dupliqué dans le
@@ -645,6 +693,10 @@ class Tournois(commands.Cog):
             "notified_5min": False,
             "categorie": (self._categories_manche(champ, manche) or [None])[0],
         }
+        # Sauvegardée tout de suite : un pilote peut cliquer « S'inscrire »
+        # avant la fin du sondage, et _refresh_manche relit l'état sur disque
+        # pour retrouver le salon privé de la manche.
+        save()
 
         notify_role = guild.get_role(RACES_NOTIFY_ROLE_ID)
         if notify_role:
@@ -657,6 +709,7 @@ class Tournois(commands.Cog):
             # Message d'info dans le salon privé (sans bouton, comme pour une course)
             info_msg = await manche_channel.send(embed=self._build_manche_embed(champ, manche))
             entry["annonces"][str(msg.id)]["manche_embed_msg_id"] = str(info_msg.id)
+            save()
 
             # Sélection de catégorie dans le salon privé, si le tournoi en propose
             # plusieurs — réutilise le même système que les courses multiclasses.
@@ -793,8 +846,11 @@ class Tournois(commands.Cog):
                     entry["manches_annoncees"].append(manche["id"])
                     continue
                 try:
-                    await self._announce_manche(entry, champ, manche)
+                    await self._announce_manche(
+                        entry, champ, manche, save=lambda: _save_state(state)
+                    )
                     entry["manches_annoncees"].append(manche["id"])
+                    _save_state(state)
                     changed = True
                 except Exception as e:
                     logger.error(
