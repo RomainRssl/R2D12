@@ -65,9 +65,14 @@ from discord.ext import commands, tasks
 from .calendar import (
     ClassRegistrationView,
     _build_class_embeds,
+    _consume_button_action,
+    _count_role_members,
+    _find_channel_embed_msg,
     _load_registrations,
+    _mark_button_action,
     _save_registrations,
     _slugify,
+    _update_class_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -180,24 +185,134 @@ async def _fetch_reputation(discord_id: str) -> int | None:
         return None
 
 
-async def _update_tournoi_inscrit(interaction: discord.Interaction, role: discord.Role):
+def _find_annonce(role_id: int) -> tuple[str, dict] | tuple[None, None]:
+    """Retrouve (message_id, annonce) d'une manche à partir de son rôle."""
+    for entry in (_load_state() or {}).values():
+        for msg_id, annonce in entry.get("annonces", {}).items():
+            if annonce.get("role_id") == role_id:
+                return msg_id, annonce
+    return None, None
+
+
+def _set_inscrits_field(emb: discord.Embed, count: int) -> discord.Embed:
+    for i, field in enumerate(emb.fields):
+        if "Inscrits" in field.name:
+            emb.set_field_at(i, name=field.name, value=str(count), inline=field.inline)
+            return emb
+    emb.add_field(name="👤 Inscrits", value=str(count), inline=True)
+    return emb
+
+
+async def _post_mono_list(
+    channel: discord.TextChannel, title: str, categorie: str | None, members: list[dict]
+) -> None:
+    """Liste des pilotes inscrits d'une manche sans choix de catégorie
+    (même rendu que la sélection de catégorie, sans boutons)."""
+    class_name = categorie or "Pilotes"
+    classes_data = {class_name: members}
+    msg = await channel.send(embeds=_build_class_embeds(title, classes_data, mono=True))
+    regs = _load_registrations()
+    regs[str(channel.id)] = {
+        "title": title,
+        "message_id": str(msg.id),
+        "classes": classes_data,
+        "classes_max": None,
+        "mono": True,
+    }
+    _save_registrations(regs)
+
+
+async def _refresh_manche(
+    guild: discord.Guild,
+    role: discord.Role,
+    joined: discord.Member | None = None,
+    left: discord.Member | None = None,
+    main_msg: discord.Message | None = None,
+) -> None:
+    """Met à jour le compteur d'inscrits (annonce + salon privé de la manche)
+    et la liste des pilotes du salon privé."""
+    msg_id, annonce = _find_annonce(role.id)
+    count = _count_role_members(
+        role, joined=joined.id if joined else None, left=left.id if left else None
+    )
+    logger.info("Inscrits manche '%s' : %d", role.name, count)
+
+    # 1. Annonce principale
     try:
-        count = len(role.members)
-        msg = interaction.message
-        if not msg or not msg.embeds:
-            return
-        emb = msg.embeds[0].copy()
-        updated = False
-        for i, field in enumerate(emb.fields):
-            if "Inscrits" in field.name:
-                emb.set_field_at(i, name=field.name, value=str(count), inline=field.inline)
-                updated = True
-                break
-        if not updated:
-            emb.add_field(name="👤 Inscrits", value=str(count), inline=True)
-        await msg.edit(embed=emb)
+        if main_msg is None and annonce:
+            ch = guild.get_channel(annonce["channel_id"]) or await guild.fetch_channel(annonce["channel_id"])
+            main_msg = await ch.fetch_message(int(msg_id))
+        if main_msg and main_msg.embeds:
+            await main_msg.edit(embed=_set_inscrits_field(main_msg.embeds[0].copy(), count))
     except Exception as e:
-        logger.warning("Mise à jour inscrit tournoi : %s", e)
+        logger.warning("Mise à jour inscrit tournoi (annonce) : %r", e)
+
+    if not annonce or not annonce.get("manche_channel_id"):
+        logger.warning("Manche '%s' : salon privé non enregistré", role.name)
+        return
+
+    # 2. Message d'infos du salon privé
+    try:
+        cid = int(annonce["manche_channel_id"])
+        manche_ch = guild.get_channel(cid) or await guild.fetch_channel(cid)
+    except Exception as e:
+        logger.warning("Manche '%s' : salon privé introuvable : %r", role.name, e)
+        return
+    try:
+        info_msg = await _find_channel_embed_msg(manche_ch, annonce.get("manche_embed_msg_id"))
+        if info_msg is None:
+            logger.warning("Manche '%s' : message d'infos introuvable dans le salon privé", role.name)
+        else:
+            await info_msg.edit(embed=_set_inscrits_field(info_msg.embeds[0].copy(), count))
+            if str(info_msg.id) != str(annonce.get("manche_embed_msg_id")):
+                state = _load_state() or {}
+                for entry in state.values():
+                    if msg_id in entry.get("annonces", {}):
+                        entry["annonces"][msg_id]["manche_embed_msg_id"] = str(info_msg.id)
+                _save_state(state)
+    except Exception as e:
+        logger.warning("Mise à jour inscrit tournoi (salon privé) : %r", e)
+
+    # 3. Liste des pilotes / sélection de catégorie
+    try:
+        key = str(manche_ch.id)
+        regs = _load_registrations()
+        data = regs.get(key)
+        members = {str(m.id): m.display_name for m in role.members}
+        if joined:
+            members[str(joined.id)] = joined.display_name
+        if left:
+            members.pop(str(left.id), None)
+
+        if data is None:
+            # Pas de sélection de catégorie : manche à catégorie unique
+            await _post_mono_list(
+                manche_ch, role.name, annonce.get("categorie"),
+                [{"id": k, "name": v} for k, v in sorted(members.items(), key=lambda kv: kv[1].lower())],
+            )
+        elif data.get("mono"):
+            cls = next(iter(data["classes"]))
+            current = [m for m in data["classes"][cls] if m["id"] in members]
+            known = {m["id"] for m in current}
+            current += [{"id": k, "name": v} for k, v in members.items() if k not in known]
+            if current != data["classes"][cls]:
+                data["classes"][cls] = current
+                _save_registrations(regs)
+                await _update_class_message(guild, key, data)
+        else:
+            # Multicatégorie : retirer des catégories les pilotes qui n'ont
+            # plus le rôle (désinscrits, rôle retiré à la main, partis du serveur)
+            changed = False
+            for c, lst in data.get("classes", {}).items():
+                kept = [m for m in lst if m["id"] in members]
+                if len(kept) != len(lst):
+                    data["classes"][c] = kept
+                    changed = True
+            if changed:
+                _save_registrations(regs)
+                await _update_class_message(guild, key, data)
+    except Exception as e:
+        logger.warning("Mise à jour liste des pilotes tournoi : %r", e)
 
 
 class TournoiButton(discord.ui.Button):
@@ -239,14 +354,16 @@ class TournoiButton(discord.ui.Button):
                     ephemeral=True,
                 )
                 return
+            _mark_button_action(interaction.user.id, role.id)
             await interaction.user.add_roles(role)
-            await _update_tournoi_inscrit(interaction, role)
+            await _refresh_manche(interaction.guild, role, joined=interaction.user, main_msg=interaction.message)
             await interaction.followup.send(f"✅ Inscrit pour **{role.name}** !", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
+        _mark_button_action(interaction.user.id, role.id)
         await interaction.user.add_roles(role)
-        await _update_tournoi_inscrit(interaction, role)
+        await _refresh_manche(interaction.guild, role, joined=interaction.user, main_msg=interaction.message)
         await interaction.followup.send(f"✅ Inscrit pour **{role.name}** !", ephemeral=True)
 
 
@@ -269,8 +386,9 @@ class TournoiUnregisterButton(discord.ui.Button):
             await interaction.response.send_message("Vous n'êtes pas inscrit.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
+        _mark_button_action(interaction.user.id, role.id)
         await interaction.user.remove_roles(role)
-        await _update_tournoi_inscrit(interaction, role)
+        await _refresh_manche(interaction.guild, role, left=interaction.user, main_msg=interaction.message)
         await interaction.followup.send(f"❌ Désinscrit de **{role.name}**.", ephemeral=True)
 
 
@@ -324,6 +442,46 @@ class Tournois(commands.Cog):
         self.check_tournois_loop.cancel()
         self.check_manche_reminders.cancel()
 
+    # ── Rôles modifiés hors des boutons ──────────────────────────────────
+
+    @staticmethod
+    def _manche_role_ids() -> set[int]:
+        return {
+            annonce.get("role_id")
+            for entry in (_load_state() or {}).values()
+            for annonce in entry.get("annonces", {}).values()
+        }
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        """Rôle de manche ajouté/retiré à la main (staff) : compteurs et listes à jour."""
+        if before.roles == after.roles:
+            return
+        manche_roles = self._manche_role_ids()
+        before_ids = {r.id for r in before.roles}
+        after_ids = {r.id for r in after.roles}
+        for rid in (after_ids - before_ids) & manche_roles:
+            if _consume_button_action(after.id, rid):
+                continue
+            role = after.guild.get_role(rid)
+            if role:
+                await _refresh_manche(after.guild, role, joined=after)
+        for rid in (before_ids - after_ids) & manche_roles:
+            if _consume_button_action(after.id, rid):
+                continue
+            role = after.guild.get_role(rid)
+            if role:
+                await _refresh_manche(after.guild, role, left=after)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        """Pilote parti du serveur : retiré des manches auxquelles il était inscrit."""
+        manche_roles = self._manche_role_ids()
+        for rid in {r.id for r in member.roles} & manche_roles:
+            role = member.guild.get_role(rid)
+            if role:
+                await _refresh_manche(member.guild, role, left=member)
+
     # ── Commandes admin ───────────────────────────────────────────────────
 
     tournois_group = app_commands.Group(
@@ -345,25 +503,11 @@ class Tournois(commands.Cog):
         errors = 0
         for entry in state.values():
             for msg_id, annonce in entry.get("annonces", {}).items():
+                role = interaction.guild.get_role(annonce["role_id"])
+                if not role:
+                    continue
                 try:
-                    role = interaction.guild.get_role(annonce["role_id"])
-                    if not role:
-                        continue
-                    count = len(role.members)
-                    channel = await self.bot.fetch_channel(annonce["channel_id"])
-                    msg = await channel.fetch_message(int(msg_id))
-                    if not msg.embeds:
-                        continue
-                    emb = msg.embeds[0].copy()
-                    found = False
-                    for i, field in enumerate(emb.fields):
-                        if "Inscrits" in field.name:
-                            emb.set_field_at(i, name=field.name, value=str(count), inline=field.inline)
-                            found = True
-                            break
-                    if not found:
-                        emb.add_field(name="👤 Inscrits", value=str(count), inline=True)
-                    await msg.edit(embed=emb)
+                    await _refresh_manche(interaction.guild, role)
                     updated += 1
                 except Exception as e:
                     logger.warning("refresh_inscrits — msg %s : %s", msg_id, e)
@@ -480,7 +624,9 @@ class Tournois(commands.Cog):
             except Exception as e:
                 logger.warning("Ping du rôle de notification impossible : %s", e)
 
-    async def _announce_manche(self, entry: dict, champ: dict, manche: dict) -> discord.Message:
+    async def _announce_manche(
+        self, entry: dict, champ: dict, manche: dict, save=lambda: None
+    ) -> discord.Message:
         """Traite une manche exactement comme une course seule
         (cogs.calendar._announce_race) : rôle + salon privé dédié, annonce
         avec boutons dans RACES_CHANNEL_ID, message d'info dupliqué dans le
@@ -545,7 +691,12 @@ class Tournois(commands.Cog):
             "server_password": manche.get("serverPassword") or "",
             "date": manche.get("date"),
             "notified_5min": False,
+            "categorie": (self._categories_manche(champ, manche) or [None])[0],
         }
+        # Sauvegardée tout de suite : un pilote peut cliquer « S'inscrire »
+        # avant la fin du sondage, et _refresh_manche relit l'état sur disque
+        # pour retrouver le salon privé de la manche.
+        save()
 
         notify_role = guild.get_role(RACES_NOTIFY_ROLE_ID)
         if notify_role:
@@ -556,7 +707,9 @@ class Tournois(commands.Cog):
 
         try:
             # Message d'info dans le salon privé (sans bouton, comme pour une course)
-            await manche_channel.send(embed=self._build_manche_embed(champ, manche))
+            info_msg = await manche_channel.send(embed=self._build_manche_embed(champ, manche))
+            entry["annonces"][str(msg.id)]["manche_embed_msg_id"] = str(info_msg.id)
+            save()
 
             # Sélection de catégorie dans le salon privé, si le tournoi en propose
             # plusieurs — réutilise le même système que les courses multiclasses.
@@ -577,6 +730,11 @@ class Tournois(commands.Cog):
                     "classes_max": None,
                 }
                 _save_registrations(regs)
+            else:
+                # Catégorie unique : liste des pilotes inscrits, sans choix
+                await _post_mono_list(
+                    manche_channel, role_base, categories[0] if categories else None, []
+                )
         except Exception as e:
             logger.error(
                 "Manche %s annoncée, mais préparation du salon %s incomplète : %s",
@@ -688,8 +846,11 @@ class Tournois(commands.Cog):
                     entry["manches_annoncees"].append(manche["id"])
                     continue
                 try:
-                    await self._announce_manche(entry, champ, manche)
+                    await self._announce_manche(
+                        entry, champ, manche, save=lambda: _save_state(state)
+                    )
                     entry["manches_annoncees"].append(manche["id"])
+                    _save_state(state)
                     changed = True
                 except Exception as e:
                     logger.error(

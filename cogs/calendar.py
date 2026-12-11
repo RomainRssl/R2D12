@@ -3,6 +3,7 @@ import json
 import re
 import unicodedata
 import logging
+import time
 import aiohttp
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -314,6 +315,26 @@ class ClassRegistrationView(discord.ui.View):
 
 # ── Bouton inscription simple ─────────────────────────────────────
 
+# Changements de rôle faits par les boutons d'inscription : (membre, rôle) ->
+# instant. Les écouteurs on_member_update les ignorent (les boutons mettent
+# déjà les compteurs à jour) et ne traitent que les changements faits à la
+# main par le staff ou par un autre bot.
+_BUTTON_ACTIONS: dict[tuple[int, int], float] = {}
+_BUTTON_ACTION_TTL = 60.0
+
+
+def _mark_button_action(member_id: int, role_id: int) -> None:
+    _BUTTON_ACTIONS[(member_id, role_id)] = time.monotonic()
+
+
+def _consume_button_action(member_id: int, role_id: int) -> bool:
+    """True si ce changement de rôle vient d'un bouton (récent), et l'oublie."""
+    now = time.monotonic()
+    for k, t in list(_BUTTON_ACTIONS.items()):
+        if now - t > _BUTTON_ACTION_TTL:
+            del _BUTTON_ACTIONS[k]
+    return _BUTTON_ACTIONS.pop((member_id, role_id), None) is not None
+
 def _count_role_members(role: discord.Role, joined: int | None = None, left: int | None = None) -> int:
     """Compte les membres du rôle en corrigeant le cache.
 
@@ -546,6 +567,7 @@ class RaceButton(discord.ui.Button):
             return
 
         await interaction.response.defer(ephemeral=True)
+        _mark_button_action(interaction.user.id, self.role_id)
         await interaction.user.add_roles(role)
         await _add_user_to_mono_list(interaction.guild, self.role_id, interaction.user)
         await _refresh_inscrit_counts(interaction.guild, self.role_id, joined=interaction.user.id)
@@ -576,6 +598,7 @@ class UnregisterButton(discord.ui.Button):
             return
 
         await interaction.response.defer(ephemeral=True)
+        _mark_button_action(interaction.user.id, self.role_id)
         await interaction.user.remove_roles(role)
 
         # Retirer aussi l'inscription de classe dans le channel de la course
@@ -624,6 +647,33 @@ class Calendar(commands.Cog):
             if classes and data.get("message_id"):
                 view = ClassRegistrationView(classes, int(key))
                 self.bot.add_view(view, message_id=int(data["message_id"]))
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        """Rôle de course ajouté/retiré à la main (staff) : compteurs et listes à jour."""
+        if before.roles == after.roles:
+            return
+        course_roles = {d.get("role_id") for d in _load_msgs().values()}
+        before_ids = {r.id for r in before.roles}
+        after_ids = {r.id for r in after.roles}
+        for rid in (after_ids - before_ids) & course_roles:
+            if _consume_button_action(after.id, rid):
+                continue
+            await _add_user_to_mono_list(after.guild, rid, after)
+            await _refresh_inscrit_counts(after.guild, rid, joined=after.id)
+        for rid in (before_ids - after_ids) & course_roles:
+            if _consume_button_action(after.id, rid):
+                continue
+            await _remove_user_from_classes(after.guild, rid, str(after.id))
+            await _refresh_inscrit_counts(after.guild, rid, left=after.id)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        """Pilote parti du serveur : retiré des courses auxquelles il était inscrit."""
+        course_roles = {d.get("role_id") for d in _load_msgs().values()}
+        for rid in {r.id for r in member.roles} & course_roles:
+            await _remove_user_from_classes(member.guild, rid, str(member.id))
+            await _refresh_inscrit_counts(member.guild, rid, left=member.id)
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
