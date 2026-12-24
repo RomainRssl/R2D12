@@ -17,6 +17,7 @@ RACES_STAFF_ROLE_ID = int(os.getenv("RACES_STAFF_ROLE_ID", "1424791316881211412"
 DATA_PREGRID = "data/pregrid.json"
 DATA_MESSAGES = "data/race_messages.json"
 DATA_REGISTRATIONS = "data/race_registrations.json"
+DATA_TOURNOIS = "data/tournois_state.json"
 PARIS = ZoneInfo("Europe/Paris")
 EMBED_COLOR = 0xF4A261
 
@@ -53,6 +54,106 @@ def _load_registrations() -> dict:
             return json.load(f)
     except FileNotFoundError:
         return {}
+
+
+def _load_tournois() -> dict:
+    try:
+        with open(DATA_TOURNOIS, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+# ── Manches de tournoi ───────────────────────────────────────────────────────
+
+def _find_manche(channel_id: int) -> tuple[str, dict] | None:
+    """(id du tournoi, annonce) si ce salon est celui d'une manche de tournoi."""
+    for tournoi_id, entry in _load_tournois().items():
+        for annonce in entry.get("annonces", {}).values():
+            if str(annonce.get("manche_channel_id")) == str(channel_id):
+                return tournoi_id, annonce
+    return None
+
+
+def _choisir_classement(par_categorie: dict, usernames: set[str]) -> dict | None:
+    """Classement à utiliser : l'unique, sinon celui où figurent le plus de pilotes présents."""
+    if len(par_categorie) == 1:
+        return next(iter(par_categorie.values()))
+    scores = [
+        (len(usernames & set(cat.get("pseudos", {}).values())), i, cat)
+        for i, cat in enumerate(par_categorie.values())
+    ]
+    best = max(scores, key=lambda s: (s[0], -s[1]), default=None)
+    return best[2] if best and best[0] else None
+
+
+def _build_manche_prompt(
+    title: str, class_name: str, members: list[dict], profiles_by_id: dict, data: dict, date: str | None
+) -> str:
+    """Faits transmis au modèle : classement du tournoi, écarts et pilotes présents.
+    Les écarts sont calculés ici pour que le modèle n'ait aucun calcul à faire."""
+    champ = data.get("championnat", {})
+    manches = [m for m in data.get("manches", []) if m.get("statut") != "ANNULEE"]
+    jouees = sum(m.get("statut") == "JOUEE" for m in manches)
+    # Le nom du compte site identifie le pilote ; à défaut, son pseudo Discord.
+    presents = {
+        (profiles_by_id.get(m["id"]) or {}).get("username") or m["name"] for m in members
+    }
+    cat = _choisir_classement(data.get("parCategorie", {}), presents) or {}
+    pseudos = cat.get("pseudos", {})
+    classement = cat.get("classement", [])
+
+    lignes = [f"Tournoi : {champ.get('nom', title)}", f"Manche : {title}"]
+    if class_name != "Pilotes":
+        lignes.append(f"Catégorie : {class_name}")
+    circuit = next((m.get("circuit") for m in manches if date and m.get("date") == date), None)
+    if circuit:
+        lignes.append(f"Circuit : {circuit}")
+    lignes.append(f"Manches déjà jouées : {jouees} sur {len(manches)}")
+    if champ.get("nbCoursesComptees"):
+        lignes.append(
+            f"Règle : seuls les {champ['nbCoursesComptees']} meilleurs résultats de chaque pilote comptent"
+        )
+    lignes.append("Barème : 100 pts au vainqueur, 90 au 2e, 85 au 3e, 75 au 4e, 70 au 5e")
+
+    if not classement:
+        lignes.append("\nAucun classement pour l'instant : n'évoque ni points ni positions.")
+        lignes.append("Pilotes présents :\n" + "\n".join(f"- {n}" for n in sorted(presents)))
+        return "\n".join(lignes)
+
+    leader = classement[0]["totalFinal"]
+    presents_lignes, absents_lignes, classes = [], [], set()
+    for i, p in enumerate(classement):
+        nom = pseudos.get(p["playerId"], "Pilote inconnu")
+        classes.add(nom)
+        infos = [f"{p['totalFinal']} pts"]
+        if i:
+            infos.append(f"à {leader - p['totalFinal']} pts du leader")
+            infos.append(f"à {classement[i - 1]['totalFinal'] - p['totalFinal']} pts de la place devant")
+        if p.get("nbVictoires"):
+            infos.append(f"{p['nbVictoires']} victoire(s)")
+        ligne = f"- {i + 1}. {nom} : " + ", ".join(infos)
+        if nom in presents:
+            presents_lignes.append(ligne)
+        elif i < 5:
+            absents_lignes.append(ligne)
+
+    lignes.append("\nPilotes présents, avec leur place au classement du tournoi :")
+    lignes += presents_lignes or ["- aucun pilote classé"]
+    nouveaux = sorted(presents - classes)
+    if nouveaux:
+        lignes.append("\nPrésents mais pas encore classés : " + ", ".join(nouveaux))
+    if absents_lignes:
+        lignes.append("\nAbsents parmi les 5 premiers :")
+        lignes += absents_lignes
+    equipes = cat.get("equipes", [])
+    if equipes:
+        lignes.append("\nClassement par équipes :")
+        lignes += [
+            f"- {i}. {e['nom']} : {e['totalFinal']} pts ({', '.join(e.get('pilotes', []))})"
+            for i, e in enumerate(equipes[:5], 1)
+        ]
+    return "\n".join(lignes)
 
 
 # ── Choix de la course ───────────────────────────────────────────────────────
@@ -160,6 +261,20 @@ class Pregrid(commands.Cog):
             logger.error("Erreur ladder API (%s) : %s", car_class, e)
             return []
 
+    async def _fetch_classement(self, tournoi_id: str) -> dict | None:
+        """Classement public d'un tournoi (les manches non révélées y restent masquées)."""
+        url = f"{SITE_URL}/api/championnats/{tournoi_id}/classement"
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    if r.status != 200:
+                        logger.error("classement API — statut %s pour %s", r.status, tournoi_id)
+                        return None
+                    return await r.json()
+        except Exception as e:
+            logger.error("Erreur classement API (%s) : %s", tournoi_id, e)
+            return None
+
     # ── Laïus generation ─────────────────────────────────────────────────────
 
     async def _generate_class_laius(
@@ -264,7 +379,10 @@ class Pregrid(commands.Cog):
         if absent_lines:
             user_prompt += "\n\nAbsents notables dans les fenêtres de points :\n" + "\n".join(absent_lines)
         user_prompt += "\n\nRédige le laïus d'avant-course pour cette classe."
+        return await self._ask_claude(user_prompt, class_name)
 
+    async def _ask_claude(self, user_prompt: str, class_name: str) -> str | None:
+        """Envoie les faits au modèle. Retourne None en cas d'échec."""
         try:
             client = anthropic.AsyncAnthropic()
             message = await client.messages.create(
@@ -315,6 +433,11 @@ class Pregrid(commands.Cog):
         minutes_before = config.get("minutes_before", DEFAULT_CONFIG["minutes_before"])
         embeds = []
 
+        # Manche de tournoi : les enjeux viennent du classement du tournoi,
+        # pas des points de classe du site.
+        manche = _find_manche(channel_id)
+        classement = await self._fetch_classement(manche[0]) if manche else None
+
         for class_name in sorted(classes_data.keys()):
             members = classes_data[class_name]
             if not members:
@@ -322,13 +445,20 @@ class Pregrid(commands.Cog):
 
             discord_ids = [m["id"] for m in members]
             profiles_raw = await self._fetch_by_discord(discord_ids)
-            ladder = await self._fetch_ladder(class_name)
-
             profiles_by_id = {p["discordId"]: p for p in profiles_raw if p.get("discordId")}
 
-            laius_text = await self._generate_class_laius(
-                class_name, title, members, profiles_by_id, ladder, config
-            )
+            if classement:
+                laius_text = await self._ask_claude(
+                    _build_manche_prompt(
+                        title, class_name, members, profiles_by_id, classement, manche[1].get("date")
+                    ) + "\n\nRédige le laïus d'avant-course pour cette manche.",
+                    class_name,
+                )
+            else:
+                ladder = await self._fetch_ladder(class_name)
+                laius_text = await self._generate_class_laius(
+                    class_name, title, members, profiles_by_id, ladder, config
+                )
 
             if laius_text:
                 description = laius_text
@@ -338,7 +468,10 @@ class Pregrid(commands.Cog):
                 logger.warning("Fallback pour classe %s (pas de laïus généré)", class_name)
 
             embed = discord.Embed(
-                title=f"🏁 {class_name} — Enjeux de la course",
+                title=(
+                    "🏁 Enjeux de la course" if class_name == "Pilotes"
+                    else f"🏁 {class_name} — Enjeux de la course"
+                ),
                 description=description,
                 color=EMBED_COLOR,
             )
