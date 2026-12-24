@@ -56,9 +56,12 @@ def _load_cookies() -> tuple[dict, dict]:
     jar = MozillaCookieJar()
     try:
         jar.load(IG_COOKIES_FILE, ignore_discard=True, ignore_expires=True)
-        # Load ALL cookies (not just instagram.com filtered) so none are missed
+        # Uniquement les cookies d'Instagram : un export de navigateur complet
+        # contient les sessions d'autres sites, qui ne doivent jamais partir.
         for cookie in jar:
-            cookies[cookie.name] = cookie.value
+            domain = cookie.domain.lstrip(".").lower()
+            if domain == "instagram.com" or domain.endswith(".instagram.com"):
+                cookies[cookie.name] = cookie.value
         csrf = cookies.get("csrftoken", "")
         if csrf:
             extra_headers["X-CSRFToken"] = csrf
