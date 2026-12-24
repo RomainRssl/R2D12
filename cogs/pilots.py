@@ -81,7 +81,7 @@ class Pilots(commands.Cog):
     async def _fetch_pilots(self) -> list[str]:
         """Retourne la liste des noms de pilotes (cache 1 h)."""
         now = datetime.utcnow()
-        if self._cache_at and (now - self._cache_at) < timedelta(hours=1):
+        if self._cache_at and (now - self._cache_at) < timedelta(minutes=5):
             return self._cache
 
         try:
@@ -342,6 +342,29 @@ class Pilots(commands.Cog):
             for p in matches
         ]
 
+
+    def invalidate_cache(self):
+        """Invalide le cache pour forcer un rechargement au prochain appel."""
+        self._cache = []
+        self._cache_at = None
+
+    @discord.app_commands.command(
+        name="refresh-pilotes",
+        description="[STAFF] Force le rechargement de la liste des pilotes",
+    )
+    async def refresh_pilots(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            await interaction.response.send_message("❌ Commande serveur uniquement.", ephemeral=True)
+            return
+        staff_role = interaction.guild.get_role(1424791316881211412)
+        if staff_role is None or staff_role not in interaction.user.roles:
+            await interaction.response.send_message("❌ Réservé au Staff.", ephemeral=True)
+            return
+        self.invalidate_cache()
+        pilots = await self._fetch_pilots()
+        await interaction.response.send_message(
+            f"✅ Cache rechargé — **{len(pilots)} pilotes** trouvés.", ephemeral=True
+        )
 
 async def setup(bot):
     await bot.add_cog(Pilots(bot))

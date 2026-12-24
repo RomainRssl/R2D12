@@ -230,7 +230,7 @@ class CreditsAdmin(commands.Cog):
             return await pilots_cog._fetch_pilots()
 
         now = datetime.utcnow()
-        if self._cache_at and (now - self._cache_at) < timedelta(hours=1):
+        if self._cache_at and (now - self._cache_at) < timedelta(minutes=5):
             return self._cache
 
         try:
