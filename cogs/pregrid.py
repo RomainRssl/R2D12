@@ -55,6 +55,57 @@ def _load_registrations() -> dict:
         return {}
 
 
+# ── Choix de la course ───────────────────────────────────────────────────────
+
+def _is_staff(user: discord.Member) -> bool:
+    return user.guild_permissions.manage_guild or any(
+        r.id == RACES_STAFF_ROLE_ID for r in user.roles
+    )
+
+
+def _resolve_course(guild: discord.Guild, course: str) -> discord.TextChannel | None:
+    """Retrouve le salon d'une course depuis son id (choix de liste) ou une mention <#id>."""
+    key = course.strip().removeprefix("<#").removesuffix(">")
+    if not key.isdecimal() or key not in _load_registrations():
+        return None
+    return guild.get_channel(int(key))
+
+
+def _list_courses(guild: discord.Guild, current: str) -> list[app_commands.Choice[str]]:
+    """Courses avec inscriptions dont le salon existe encore : à venir d'abord, puis les autres."""
+    dates = {}
+    for m in _load_messages().values():
+        try:
+            dates[str(m.get("channel_id"))] = datetime.fromisoformat(
+                m["date"].replace("Z", "+00:00")
+            ).astimezone(PARIS)
+        except (KeyError, AttributeError, ValueError):
+            continue
+
+    now = datetime.now(PARIS)
+    found = []
+    for key, data in _load_registrations().items():
+        channel = guild.get_channel(int(key))
+        title = data.get("title") or "Course"
+        if channel is None or current.lower() not in f"{title} {channel.name}".lower():
+            continue
+        dt = dates.get(key)
+        count = sum(len(m) for m in data.get("classes", {}).values())
+        suffix = (f" · {dt:%d/%m %H:%M}" if dt else "") + f" · {count} inscrit(s)"
+        order = (dt is None or dt < now, abs((dt - now).total_seconds()) if dt else 0)
+        found.append((order, app_commands.Choice(name=title[: 100 - len(suffix)] + suffix, value=key)))
+    found.sort(key=lambda c: c[0])
+    return [choice for _, choice in found[:25]]
+
+
+async def _course_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    if interaction.guild is None or not _is_staff(interaction.user):
+        return []
+    return _list_courses(interaction.guild, current)
+
+
 # ── Cog ──────────────────────────────────────────────────────────────────────
 
 class Pregrid(commands.Cog):
@@ -68,9 +119,7 @@ class Pregrid(commands.Cog):
     # ── Permission check ─────────────────────────────────────────────────────
 
     def _is_staff(self, user: discord.Member) -> bool:
-        return user.guild_permissions.manage_guild or any(
-            r.id == RACES_STAFF_ROLE_ID for r in user.roles
-        )
+        return _is_staff(user)
 
     # ── Site API calls ───────────────────────────────────────────────────────
 
@@ -407,11 +456,12 @@ class Pregrid(commands.Cog):
         name="forcer",
         description="Force le post immédiat du laïus pour un channel de course",
     )
-    @app_commands.describe(channel="Channel privé de la course")
+    @app_commands.describe(course="Course avec des inscriptions (tape son nom pour filtrer)")
+    @app_commands.autocomplete(course=_course_autocomplete)
     async def pregrid_forcer(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel,
+        course: str,
     ):
         if not self._is_staff(interaction.user):
             await interaction.response.send_message(
@@ -421,10 +471,10 @@ class Pregrid(commands.Cog):
 
         await interaction.response.defer(ephemeral=False)
 
-        regs = _load_registrations()
-        if str(channel.id) not in regs:
+        channel = _resolve_course(interaction.guild, course)
+        if channel is None:
             await interaction.followup.send(
-                f"❌ Aucune inscription trouvée pour {channel.mention}.", ephemeral=True
+                "❌ Course introuvable : choisis-la dans la liste proposée.", ephemeral=True
             )
             return
 
@@ -445,11 +495,12 @@ class Pregrid(commands.Cog):
         name="apercu",
         description="Affiche le laïus en éphémère sans le poster dans le channel",
     )
-    @app_commands.describe(channel="Channel privé de la course")
+    @app_commands.describe(course="Course avec des inscriptions (tape son nom pour filtrer)")
+    @app_commands.autocomplete(course=_course_autocomplete)
     async def pregrid_apercu(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel,
+        course: str,
     ):
         if not self._is_staff(interaction.user):
             await interaction.response.send_message(
@@ -459,10 +510,10 @@ class Pregrid(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
-        regs = _load_registrations()
-        if str(channel.id) not in regs:
+        channel = _resolve_course(interaction.guild, course)
+        if channel is None:
             await interaction.followup.send(
-                f"❌ Aucune inscription trouvée pour {channel.mention}.", ephemeral=True
+                "❌ Course introuvable : choisis-la dans la liste proposée.", ephemeral=True
             )
             return
 
