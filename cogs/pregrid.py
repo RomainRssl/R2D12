@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import logging
 import aiohttp
@@ -73,6 +74,19 @@ def _find_manche(channel_id: int) -> tuple[str, dict] | None:
             if str(annonce.get("manche_channel_id")) == str(channel_id):
                 return tournoi_id, annonce
     return None
+
+
+def _departs() -> dict[str, str]:
+    """Salon -> date de départ (ISO), pour les courses classiques et les manches de tournoi."""
+    departs = {}
+    for race in _load_messages().values():
+        if race.get("channel_id") and race.get("date"):
+            departs[str(race["channel_id"])] = race["date"]
+    for entry in _load_tournois().values():
+        for annonce in entry.get("annonces", {}).values():
+            if annonce.get("manche_channel_id") and annonce.get("date"):
+                departs[str(annonce["manche_channel_id"])] = annonce["date"]
+    return departs
 
 
 def _choisir_classement(par_categorie: dict, usernames: set[str]) -> dict | None:
@@ -175,12 +189,10 @@ def _resolve_course(guild: discord.Guild, course: str) -> discord.TextChannel | 
 def _list_courses(guild: discord.Guild, current: str) -> list[app_commands.Choice[str]]:
     """Courses avec inscriptions dont le salon existe encore : à venir d'abord, puis les autres."""
     dates = {}
-    for m in _load_messages().values():
+    for key, date in _departs().items():
         try:
-            dates[str(m.get("channel_id"))] = datetime.fromisoformat(
-                m["date"].replace("Z", "+00:00")
-            ).astimezone(PARIS)
-        except (KeyError, AttributeError, ValueError):
+            dates[key] = datetime.fromisoformat(date.replace("Z", "+00:00")).astimezone(PARIS)
+        except ValueError:
             continue
 
     now = datetime.now(PARIS)
@@ -383,6 +395,8 @@ class Pregrid(commands.Cog):
 
     async def _ask_claude(self, user_prompt: str, class_name: str) -> str | None:
         """Envoie les faits au modèle. Retourne None en cas d'échec."""
+        # « pseudo#1234 » : ancien format Discord resté dans certains noms du site
+        user_prompt = re.sub(r"(?<=\S)#\d{4}\b", "", user_prompt)
         try:
             client = anthropic.AsyncAnthropic()
             message = await client.messages.create(
@@ -495,7 +509,7 @@ class Pregrid(commands.Cog):
     @tasks.loop(minutes=1)
     async def check_pregrid_loop(self):
         now = datetime.now(PARIS)
-        messages = _load_messages()
+        departs = _departs()
         pregrid = _load_pregrid()
         changed = False
 
@@ -504,11 +518,8 @@ class Pregrid(commands.Cog):
             posted: list = guild_data.setdefault("posted", [])
             minutes_before = config.get("minutes_before", DEFAULT_CONFIG["minutes_before"])
 
-            for _msg_id, race_data in messages.items():
-                channel_id = str(race_data.get("channel_id", ""))
-                if not channel_id or channel_id in posted:
-                    continue
-                if not race_data.get("date"):
+            for channel_id, date in departs.items():
+                if channel_id in posted:
                     continue
 
                 regs = _load_registrations()
@@ -517,7 +528,7 @@ class Pregrid(commands.Cog):
 
                 try:
                     race_dt = datetime.fromisoformat(
-                        race_data["date"].replace("Z", "+00:00")
+                        date.replace("Z", "+00:00")
                     ).astimezone(PARIS)
                 except ValueError:
                     continue
