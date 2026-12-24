@@ -219,8 +219,9 @@ class Pregrid(commands.Cog):
         try:
             client = anthropic.AsyncAnthropic()
             message = await client.messages.create(
-                model="claude-sonnet-4-5",
-                max_tokens=400,
+                model="claude-sonnet-5-6",
+                max_tokens=4000,  # la réflexion du modèle compte dans cette limite
+                extra_body={"output_config": {"effort": "low"}},
                 system=(
                     "Tu es le commentateur officiel de la ligue SimRacing PADS (Par amour du spin). "
                     "Tu rédiges des laïus d'avant-course en français, style journaliste sportif percutant. "
@@ -230,7 +231,14 @@ class Pregrid(commands.Cog):
                 ),
                 messages=[{"role": "user", "content": user_prompt}],
             )
-            return message.content[0].text
+            if message.stop_reason == "refusal":
+                logger.warning("Laïus refusé par le modèle pour classe %s", class_name)
+                return None
+            if message.stop_reason == "max_tokens":
+                logger.warning("Laïus tronqué pour classe %s", class_name)
+                return None
+            texte = "".join(b.text for b in message.content if b.type == "text").strip()
+            return texte or None
         except Exception as e:
             logger.error("Erreur Anthropic pour classe %s : %s", class_name, e)
             return None
