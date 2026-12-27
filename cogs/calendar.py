@@ -13,6 +13,7 @@ import discord
 logger = logging.getLogger(__name__)
 
 SITE_URL = os.getenv("RACES_SITE_URL", "https://paramourduspin.fun")
+BOT_API_SECRET = os.getenv("BOT_API_SECRET", "")
 RACES_CHANNEL_ID = int(os.getenv("RACES_CHANNEL_ID", "0"))
 RACES_CATEGORY_ID = int(os.getenv("RACES_CATEGORY_ID", "1399427481945247817"))
 RACES_STAFF_ROLE_ID = int(os.getenv("RACES_STAFF_ROLE_ID", "1424791316881211412"))
@@ -730,7 +731,8 @@ class Calendar(commands.Cog):
                 async with s.get(
                     f"{SITE_URL}/api/events",
                     timeout=aiohttp.ClientTimeout(total=10),
-                    headers={"Accept": "application/json"},
+                    # Sans ce secret, le site ne renvoie pas serverPassword.
+                    headers={"Accept": "application/json", "x-bot-secret": BOT_API_SECRET},
                 ) as r:
                     if r.status != 200:
                         logger.error("API /api/events — statut %s", r.status)
